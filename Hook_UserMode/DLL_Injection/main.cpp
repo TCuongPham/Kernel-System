@@ -22,6 +22,7 @@ DWORD FindProcessIdByName(const wchar_t* processName)
 
     if (Process32FirstW(hSnap, &pe)) {
         do {
+            // So sánh chuỗi không phân biệt hoa/thường
             if (_wcsicmp(pe.szExeFile, processName) == 0) {
                 pid = pe.th32ProcessID;
                 break;
@@ -33,15 +34,16 @@ DWORD FindProcessIdByName(const wchar_t* processName)
     return pid;
 }
 
-// Kiểm tra DLL đã xuất hiện trong danh sách module của tiến trình đích hay chưa
+// Kiểm tra DLL trong danh sách module của tiến trình
 bool IsModuleLoadedInProcess(DWORD pid, const wchar_t* dllFileName)
 {
+    // Chụp snapshot module
     HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
     if (hSnap == INVALID_HANDLE_VALUE) {
         return false;
     }
 
-    MODULEENTRY32W me{};
+    MODULEENTRY32W me{}; // Khởi tạo struct chứa thông tin module
     me.dwSize = sizeof(me);
     bool found = false;
 
@@ -58,9 +60,10 @@ bool IsModuleLoadedInProcess(DWORD pid, const wchar_t* dllFileName)
     return found;
 }
 
-// Lấy đường dẫn đầy đủ tới HookPayload.dll nằm cùng thư mục với Injector .exe
+// Lấy đường dẫn tới HookPayload.dll cùng thư mục với Injector.exe
 std::wstring GetPayloadDllPath()
 {
+    // Lấy đường dẫn tiến trình đang chạy (Injector.exe)
     wchar_t exePath[MAX_PATH] = { 0 };
     DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     if (len == 0 || len >= MAX_PATH) {
@@ -68,105 +71,113 @@ std::wstring GetPayloadDllPath()
     }
 
     std::wstring path(exePath, len);
-    size_t pos = path.find_last_of(L"\\/");
+    size_t pos = path.find_last_of(L"\\/"); // Lấy vị trí dấu / cuối
     if (pos == std::wstring::npos) {
         return L"HookPayload.dll";
     }
+    // Ghép tên dll nạp vào đường dẫn
     return path.substr(0, pos + 1) + L"HookPayload.dll";
 }
 
-// Cấp quyền đọc + thực thi cho ALL APPLICATION PACKAGES (S-1-15-2-1)
-// để tránh lỗi ACCESS_DENIED khi inject vào Notepad bản Windows 11 (AppContainer/Packaged)
+// Cấp quyền đọc + thực thi cho ALL APPLICATION PACKAGES (với mã: S-1-15-2-1) đối với file DLL 
 void GrantAppContainerReadExecute(const std::wstring& filePath)
 {
     PSID appPkgSid = nullptr;
+    // Chuyển chuỗi sang cấu trúc nhị phân Sid
     if (!ConvertStringSidToSidW(L"S-1-15-2-1", &appPkgSid)) {
         return;
     }
 
-    PACL oldDacl = nullptr;
-    PSECURITY_DESCRIPTOR pSD = nullptr;
+    // Lấy danh sách quyền hiện tại
+    PACL oldDacl = nullptr; // Con trỏ tới ds quyền trong pSD
+    PSECURITY_DESCRIPTOR pSD = nullptr; // Vùng nhớ chứa cấu trúc mô tả bảo mật
     if (GetNamedSecurityInfoW(filePath.c_str(), SE_FILE_OBJECT,
                               DACL_SECURITY_INFORMATION,
                               nullptr, nullptr, &oldDacl, nullptr, &pSD) == ERROR_SUCCESS) {
-        EXPLICIT_ACCESSW ea{};
-        ea.grfAccessPermissions = GENERIC_READ | GENERIC_EXECUTE;
-        ea.grfAccessMode = GRANT_ACCESS;
-        ea.grfInheritance = NO_INHERITANCE;
-        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-        ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
-        ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(appPkgSid);
+        EXPLICIT_ACCESSW ea{}; 
+        ea.grfAccessPermissions = GENERIC_READ | GENERIC_EXECUTE; // Cấp quyền đọc + thực thi
+		ea.grfAccessMode = GRANT_ACCESS;  // Thêm quyền mới 
+        ea.grfInheritance = NO_INHERITANCE; 
+		ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP; 
+		ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(appPkgSid); // Gán SID của ALL APPLICATION PACKAGES
 
         PACL newDacl = nullptr;
+
+        // Thêm quy tắc mới ea vào các mục quyền trong oldDacl
         if (SetEntriesInAclW(1, &ea, oldDacl, &newDacl) == ERROR_SUCCESS) {
             SetNamedSecurityInfoW(const_cast<LPWSTR>(filePath.c_str()), SE_FILE_OBJECT,
                                   DACL_SECURITY_INFORMATION,
-                                  nullptr, nullptr, newDacl, nullptr);
+                                  nullptr, nullptr, newDacl, nullptr); // Ghi đè newDacl
             LocalFree(newDacl);
         }
         LocalFree(pSD);
     }
-
     LocalFree(appPkgSid);
 }
 
 // Thực hiện DLL Injection bằng VirtualAllocEx + WriteProcessMemory + CreateRemoteThread(LoadLibraryW)
 bool InjectDLL(DWORD pid, const std::wstring& dllPath)
 {
+	// Mở tiến trình đích với quyền cần thiết
     HANDLE hProcess = OpenProcess(
-        PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
-        PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
+        PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | 
+        PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ, 
         FALSE,
         pid
     );
     if (!hProcess) {
-        std::wcerr << L"[-] OpenProcess that bai! Ma loi: " << GetLastError() << L'\n';
+        std::wcerr << L"OpenProcess that bai! Ma loi: " << GetLastError() << L'\n';
         return false;
     }
 
+	// Cấp phát bộ nhớ trong tiến trình đích để lưu đường dẫn DLL
     const size_t pathSize = (dllPath.size() + 1) * sizeof(wchar_t);
     LPVOID remoteMem = VirtualAllocEx(hProcess, nullptr, pathSize,
                                       MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!remoteMem) {
-        std::wcerr << L"[-] VirtualAllocEx that bai! Ma loi: " << GetLastError() << L'\n';
+        std::wcerr << L"VirtualAllocEx that bai! Ma loi: " << GetLastError() << L'\n';
         CloseHandle(hProcess);
         return false;
     }
-
+	// Ghi đường dẫn DLL vào bộ nhớ đã cấp phát trong tiến trình đích
     if (!WriteProcessMemory(hProcess, remoteMem, dllPath.c_str(), pathSize, nullptr)) {
-        std::wcerr << L"[-] WriteProcessMemory that bai! Ma loi: " << GetLastError() << L'\n';
+        std::wcerr << L"WriteProcessMemory that bai! Ma loi: " << GetLastError() << L'\n';
         VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
         CloseHandle(hProcess);
         return false;
     }
 
+	// Lấy địa chỉ hàm LoadLibraryW từ kernel32.dll
     HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
     LPVOID pLoadLibraryW = hKernel32
         ? reinterpret_cast<LPVOID>(GetProcAddress(hKernel32, "LoadLibraryW"))
         : nullptr;
     if (!pLoadLibraryW) {
-        std::wcerr << L"[-] Khong lay duoc dia chi LoadLibraryW!\n";
+        std::wcerr << L"Khong lay duoc dia chi LoadLibraryW!\n";
         VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
         CloseHandle(hProcess);
         return false;
     }
 
+	// Tạo thread trong tiến trình đích để gọi LoadLibraryW với đường dẫn DLL
     HANDLE hThread = CreateRemoteThread(
         hProcess,
-        nullptr,
-        0,
-        reinterpret_cast<LPTHREAD_START_ROUTINE>(pLoadLibraryW),
-        remoteMem,
-        0,
-        nullptr
+		nullptr, // lpThreadAttributes
+		0, // dwStackSize
+		reinterpret_cast<LPTHREAD_START_ROUTINE>(pLoadLibraryW), // lpStartAddress
+		remoteMem, // lpParameter: địa chỉ đường dẫn DLL trong tiến trình đích
+		0, // dwCreationFlags
+		nullptr // lpThreadId
     );
     if (!hThread) {
-        std::wcerr << L"[-] CreateRemoteThread that bai! Ma loi: " << GetLastError() << L'\n';
+        std::wcerr << L"CreateRemoteThread that bai! Ma loi: " << GetLastError() << L'\n';
         VirtualFreeEx(hProcess, remoteMem, 0, MEM_RELEASE);
         CloseHandle(hProcess);
         return false;
     }
 
+	// Chờ thread hoàn tất (tối đa 5 giây)
     WaitForSingleObject(hThread, 5000);
 
     // Dọn bộ nhớ đường dẫn trong tiến trình đích
@@ -174,72 +185,48 @@ bool InjectDLL(DWORD pid, const std::wstring& dllPath)
     CloseHandle(hThread);
     CloseHandle(hProcess);
 
+	// Kiểm tra xem DLL được nạp thành công
     return IsModuleLoadedInProcess(pid, L"HookPayload.dll");
 }
 
+// Entry point của injector
 int wmain(int argc, wchar_t* argv[])
 {
+	// Lấy tên tiến trình mục tiêu từ tham số, mặc định notepad.exe
     const wchar_t* targetProcName = (argc >= 2) ? argv[1] : L"notepad.exe";
 
+	// Lấy đường dẫn tới HookPayload.dll cùng thư mục với Injector.exe
     std::wstring dllPath = GetPayloadDllPath();
     if (dllPath.empty() || GetFileAttributesW(dllPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        std::wcerr << L"[-] Khong tim thay HookPayload.dll tai: " << dllPath << L'\n';
+        std::wcerr << L"Khong tim thay HookPayload.dll tai: " << dllPath << L'\n';
         return 1;
     }
 
+	// Cấp quyền đọc + thực thi cho ALL APPLICATION PACKAGES để tiến trình có thể load DLL
     GrantAppContainerReadExecute(dllPath);
 
-    std::wcout << L"[1] Dang tim tien trinh: " << targetProcName << L"...\n";
+	// Tìm PID của tiến trình mục tiêu
     DWORD pid = FindProcessIdByName(targetProcName);
 
-    // Nếu chưa thấy notepad.exe đang chạy thì tự khởi chạy bản System32 để demo
-    if (pid == 0 && _wcsicmp(targetProcName, L"notepad.exe") == 0) {
-        std::wcout << L"[*] Chua thay notepad.exe, dang khoi chay notepad.exe...\n";
-        STARTUPINFOW si{};
-        PROCESS_INFORMATION pi{};
-        si.cb = sizeof(si);
-        wchar_t cmd[] = L"notepad.exe";
-        if (CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-            WaitForInputIdle(pi.hProcess, 3000);
-            for (int attempt = 0; attempt < 10 && pid == 0; ++attempt) {
-                Sleep(200);
-                pid = FindProcessIdByName(L"notepad.exe");
-            }
-            if (pid == 0) {
-                pid = pi.dwProcessId;
-            }
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-        }
-    }
-
     if (pid == 0) {
-        std::wcerr << L"[-] Khong tim thay tien trinh " << targetProcName << L"!\n";
+        std::wcerr << L"Khong tim thay tien trinh " << targetProcName << L"!\n";
+        std::wcin.get();
         return 1;
     }
 
-    std::wcout << L"[2] Da tim thay PID = " << pid << L'\n';
-    std::wcout << L"    DLL Path: " << dllPath << L'\n';
-
+	// Kiểm tra xem DLL được nạp, nếu chưa thì inject
     if (IsModuleLoadedInProcess(pid, L"HookPayload.dll")) {
         std::wcout << L"[!] HookPayload.dll da duoc nap vao tien trinh nay truoc do.\n";
     } else {
-        std::wcout << L"[3] Dang inject HookPayload.dll vao tien trinh...\n";
         if (!InjectDLL(pid, dllPath)) {
-            std::wcerr << L"[-] Inject that bai! (Kiem tra bitness x64/Win32 hoac quyen Admin)\n";
+            std::wcerr << L"Inject that bai! (Kiem tra bitness x64/Win32 hoac quyen Admin)\n";
+            std::wcin.get();
             return 1;
         }
-        std::wcout << L"[+] Inject thanh cong! IAT Hook CreateFileW da duoc cai dat.\n";
     }
 
     wchar_t tempPath[MAX_PATH] = { 0 };
     GetTempPathW(MAX_PATH, tempPath);
-    std::wcout << L"\n[Huong dan test tren Notepad]\n";
-    std::wcout << L"  1. Thu mo (Ctrl+O) hoac luu (Ctrl+S) file trong Notepad.\n";
-    std::wcout << L"  2. Xem log CreateFileW tai: " << tempPath << L"notepad_iat_hook.log\n";
-    std::wcout << L"     (Hoac mo DebugView de xem OutputDebugStringW).\n";
-    std::wcout << L"  3. Thu luu/mo file ten 'block_test.txt' de xem hook chan CreateFileW!\n";
 
-    std::wcin.get();
     return 0;
 }
