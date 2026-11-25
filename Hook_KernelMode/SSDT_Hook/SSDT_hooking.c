@@ -107,7 +107,7 @@ static BOOLEAN EncodeSsdtOffset(
     return TRUE;
 }
 
-// 3. Dò KeServiceDescriptorTable từ MSR IA32_LSTAR (KiSystemCall64)
+// 3. Tìm KeServiceDescriptorTable từ MSR IA32_LSTAR (KiSystemCall64)
 static PKSERVICE_TABLE_DESCRIPTOR FindSsdtFromLstar(VOID)
 {
 	// Đọc MSR IA32_LSTAR để lấy địa chỉ của KiSystemCall64Shadow (điểm entry của syscall)
@@ -120,8 +120,7 @@ static PKSERVICE_TABLE_DESCRIPTOR FindSsdtFromLstar(VOID)
 
     // 1. Vượt qua KiSystemCall64Shadow:
     //    Tìm lệnh jmp rel32 (0xE9) nhảy ra khỏi vùng KVASCODE sang nt!KiSystemServiceUser
-    //    (khoảng cách nhảy lớn hơn 0x10000 byte)
-  
+
 	//	Quét trong phạm vi 0x400 byte từ lstar để tìm jmp rel32
     for (SIZE_T i = 0; i < 0x400 - 5; i++) {
         if (!MmIsAddressValid((PVOID)(scanBase + i + 4))) {
@@ -130,7 +129,7 @@ static PKSERVICE_TABLE_DESCRIPTOR FindSsdtFromLstar(VOID)
 		// Nếu tìm thấy opcode 0xE9 (jmp rel32)
         if (scanBase[i] == 0xE9) {
 			LONG rel32 = *(const LONG*)(scanBase + i + 1); // Lấy giá trị rel32 nhảy
-			// Kiểm tra xem rel32 có lớn hơn 0x10000 (nhảy ra khỏi vùng KVASCODE)
+			// Kiểm tra rel32 có lớn hơn 0x10000 (nhảy ra khỏi vùng KVASCODE)
             if (rel32 < -0x10000 || rel32 > 0x10000) {
 				// Tính địa chỉ đích nhảy: (current + 5 + rel32)
                 ULONG_PTR jmpTarget = (ULONG_PTR)(scanBase + i + 5) + (LONGLONG)rel32;
@@ -151,7 +150,7 @@ static PKSERVICE_TABLE_DESCRIPTOR FindSsdtFromLstar(VOID)
         if (!MmIsAddressValid((PVOID)(scanBase + i + 13))) {
             break;
         }
-		// Kiểm tra chuỗi byte của 2 lệnh LEA liên tiếp
+		// Kiểm tra chuỗi byte của 2 lệnh LEA
         if (scanBase[i] == 0x4C && scanBase[i + 1] == 0x8D && scanBase[i + 2] == 0x15 &&
             scanBase[i + 7] == 0x4C && scanBase[i + 8] == 0x8D && scanBase[i + 9] == 0x1D)
         {
@@ -412,14 +411,14 @@ NTSTATUS NTAPI HookedNtTerminateProcess(
     return STATUS_SUCCESS;
 }
 
-// 8. Gỡ hook an toàn: khôi phục SSDT entry -> chờ thread thoát -> khôi phục Code Cave
+// 8. Gỡ hook: khôi phục SSDT entry -> chờ thread thoát -> khôi phục Code Cave
 VOID DriverUnload(_In_ PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
 
-    InterlockedExchange(&g_IsUnloading, 1);
+	InterlockedExchange(&g_IsUnloading, 1); // Đánh dấu driver đang gỡ bỏ
 
-    // 1. Khôi phục SSDT entry trước để ngăn luồng mới nhảy vào Code Cave
+    // 1. Khôi phục SSDT entry trước ngăn luồng mới vào Code Cave
     if (g_SsdtEntryPtr != NULL && g_OriginalSsdtEntry != 0) {
         WriteKernelMemoryMdl(
             g_SsdtEntryPtr,
@@ -428,18 +427,18 @@ VOID DriverUnload(_In_ PDRIVER_OBJECT DriverObject)
         );
     }
 
-    // 2. Chờ tất cả các luồng đang xử lý bên trong HookedNtTerminateProcess thoát ra
+    // 2. Chờ các luồng đang xử lý bên trong HookedNtTerminateProcess thoát ra
     LARGE_INTEGER interval;
     interval.QuadPart = -10000LL * 25; // 25ms
     while (InterlockedCompareExchange(&g_ActiveThreads, 0, 0) > 0) {
-        KeDelayExecutionThread(KernelMode, FALSE, &interval);
+        KeDelayExecutionThread(KernelMode, FALSE, &interval); 
     }
 
-    // 3. Chờ thêm 100ms để đảm bảo không còn luồng nào đang ở chỉ thị nhảy cuối cùng hoặc trong Code Cave
+    // 3. Chờ thêm 100ms 
     interval.QuadPart = -10000LL * 100;
     KeDelayExecutionThread(KernelMode, FALSE, &interval);
 
-    // 4. Khôi phục lại byte 0xCC cho Code Cave sau khi chắc chắn không còn luồng nào chạy qua
+    // 4. Khôi phục lại byte 0xCC cho Code Cave 
     if (g_CavePatched && g_CodeCaveAddr != NULL) {
         WriteKernelMemoryMdl(
             g_CodeCaveAddr,
@@ -447,10 +446,7 @@ VOID DriverUnload(_In_ PDRIVER_OBJECT DriverObject)
             STUB_SIZE
         );
     }
-
-    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL, "[Win11-SSDT] Da go hook an toan.\n");
 }
-
 
 // 9. DriverEntry
 NTSTATUS DriverEntry(
@@ -460,22 +456,25 @@ NTSTATUS DriverEntry(
     UNREFERENCED_PARAMETER(RegistryPath);
     DriverObject->DriverUnload = DriverUnload;
 
+	// Tìm KSERVICE_TABLE_DESCRIPTOR từ MSR IA32_LSTAR
     PKSERVICE_TABLE_DESCRIPTOR ssdtBase = FindSsdtFromLstar();
     if (ssdtBase == NULL || ssdtBase->ServiceTableBase == NULL) {
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "[Win11-SSDT] Khong tim thay SSDT.\n");
         return STATUS_NOT_FOUND;
     }
 
+	// Lấy SSN của NtTerminateProcess từ ntdll.dll
     ULONG ssn = 0;
     if (!GetNtTerminateProcessSsn(&ssn) || ssn >= ssdtBase->NumberOfServices) {
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "[Win11-SSDT] Khong lay duoc SSN hop le.\n");
         return STATUS_NOT_FOUND;
     }
 
+	// Lưu trữ con trỏ tới entry SSDT và giá trị gốc
     g_SsdtEntryPtr = &ssdtBase->ServiceTableBase[ssn];
     g_OriginalSsdtEntry = *g_SsdtEntryPtr;
 
-    // Giải mã địa chỉ hàm gốc hiện tại từ entry SSDT (offset << 4 tính từ ServiceTableBase)
+    // Lấy địa chỉ hàm gốc hiện tại từ entry SSDT (offset << 4 tính từ ServiceTableBase)
     LONGLONG origOffset = (LONGLONG)g_OriginalSsdtEntry >> 4;
     g_OriginalNtTerminate = (PFN_NT_TERMINATE_PROCESS)((UCHAR*)ssdtBase->ServiceTableBase + origOffset);
 
@@ -486,7 +485,7 @@ NTSTATUS DriverEntry(
         return STATUS_NOT_FOUND;
     }
 
-    RtlCopyMemory(g_OriginalCaveBytes, g_CodeCaveAddr, STUB_SIZE);
+	RtlCopyMemory(g_OriginalCaveBytes, g_CodeCaveAddr, STUB_SIZE); // Lưu byte gốc trong Code Cave
 
     // Stub nhảy 64-bit: mov rax, HookedNtTerminateProcess (48 B8 <8 bytes>) ; jmp rax (FF E0)
     UCHAR stub[STUB_SIZE] = {
@@ -497,12 +496,14 @@ NTSTATUS DriverEntry(
     ULONG_PTR hookAddr = (ULONG_PTR)HookedNtTerminateProcess;
     RtlCopyMemory(stub + 2, &hookAddr, sizeof(ULONG_PTR));
 
+	// Ghi stub vào Code Cave
     NTSTATUS status = WriteKernelMemoryMdl(g_CodeCaveAddr, stub, STUB_SIZE);
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    g_CavePatched = TRUE;
+	g_CavePatched = TRUE; // Đánh dấu Code Cave đã được ghi đè
 
+	// Mã hóa offset 32-bit từ ServiceTableBase tới Code Cave và ghi vào SSDT entry
     LONG encodedStub = 0;
     if (!EncodeSsdtOffset(ssdtBase->ServiceTableBase, (ULONG_PTR)g_CodeCaveAddr, g_OriginalSsdtEntry, &encodedStub)) {
         WriteKernelMemoryMdl(g_CodeCaveAddr, g_OriginalCaveBytes, STUB_SIZE);
