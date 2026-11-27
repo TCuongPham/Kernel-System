@@ -15,13 +15,13 @@
 NTKERNELAPI UCHAR* PsGetProcessImageFileName(_In_ PEPROCESS Process);
 
 static ULONG_PTR        g_OriginalLstar = 0; // Địa chỉ KiSystemCall64 gốc
-static PUCHAR           g_HookStub = NULL;   // Vùng nhớ thực thi chứa stub Assembly
+static PUCHAR           g_HookStub = NULL;   // Vùng nhớ thực thi chứa mã Assembly
 static ULONG            g_SsnNtOpenProcess = 0; // SSN của NtOpenProcess (từ ntdll.dll)
 
 static volatile LONG    g_ActiveThreads = 0; // Số lượng luồng đang thực thi trong Hook
 static volatile LONG    g_IsUnloading = 0; // Cờ đánh dấu driver đang gỡ
 
-// 1. Tra cứu SSN của NtOpenProcess từ file ntdll.dll trên đĩa
+// 1. Tìm SSN của NtOpenProcess từ file ntdll.dll trên đĩa
 static BOOLEAN GetNtOpenProcessSsn(_Out_ PULONG OutSsn)
 {
     if (OutSsn == NULL) {
@@ -220,46 +220,26 @@ static PUCHAR CreateSyscallHookStub(
     _In_ ULONG_PTR OriginalLstar,
     _In_ ULONG_PTR HandlerFunc)
 {
-    // Machine code x64 tương ứng:
-    //   cmp eax, TargetSsn
-    //   je HandleNtOpenProcess
-    //   jmp qword ptr [OriginalLstar]
-    // HandleNtOpenProcess:
-    //   swapgs
-    //   mov gs:[10h], rsp
-    //   mov rsp, gs:[1A8h]
-    //   push rax, rcx, rdx, r8, r9, r10, r11
-    //   sub rsp, 28h
-    //   sti
-    //   mov rcx, rdx ; mov rdx, r9
-    //   mov rax, HandlerFunc ; call rax
-    //   cli
-    //   test al, al
-    //   jnz BlockSyscall
-    // AllowSyscall:
-    //   add rsp, 28h ; pop r11..rax ; mov rsp, gs:[10h] ; swapgs ; jmp [OriginalLstar]
-    // BlockSyscall:
-    //   add rsp, 28h ; pop r11..rax ; mov eax, 0xC0000022 ; mov rsp, gs:[10h] ; swapgs ; sysretq
     static const UCHAR stubTemplate[] = {
-        /* 0x00 */ 0x3D, 0x00, 0x00, 0x00, 0x00,                   // cmp eax, <TargetSsn>
+        /* 0x00 */ 0x3D, 0x00, 0x00, 0x00, 0x00,                   // cmp eax, <TargetSsn> 
         /* 0x05 */ 0x74, 0x0E,                                     // je HandleNtOpenProcess (+14 bytes)
         /* 0x07 */ 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00,             // jmp qword ptr [rip+0]
         /* 0x0D */ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // <OriginalLstar>
 
         // HandleNtOpenProcess:
-        /* 0x15 */ 0x0F, 0x01, 0xF8,                               // swapgs
-        /* 0x18 */ 0x65, 0x48, 0x89, 0x24, 0x25, 0x10, 0x00, 0x00, 0x00, // mov gs:[10h], rsp
-        /* 0x21 */ 0x65, 0x48, 0x8B, 0x24, 0x25, 0xA8, 0x01, 0x00, 0x00, // mov rsp, gs:[1A8h]
-        /* 0x2A */ 0x50,                                           // push rax
-        /* 0x2B */ 0x51,                                           // push rcx
-        /* 0x2C */ 0x52,                                           // push rdx
-        /* 0x2D */ 0x41, 0x50,                                     // push r8
-        /* 0x2F */ 0x41, 0x51,                                     // push r9
-        /* 0x31 */ 0x41, 0x52,                                     // push r10
-        /* 0x33 */ 0x41, 0x53,                                     // push r11
-        /* 0x35 */ 0x48, 0x83, 0xEC, 0x28,                         // sub rsp, 28h
-        /* 0x39 */ 0xFB,                                           // sti
-        /* 0x3A */ 0x48, 0x89, 0xD1,                               // mov rcx, rdx (DesiredAccess)
+		/* 0x15 */ 0x0F, 0x01, 0xF8,                               // swapgs -- Đổi thanh ghi GS từ User Mode sang Kernel KPCR
+        /* 0x18 */ 0x65, 0x48, 0x89, 0x24, 0x25, 0x10, 0x00, 0x00, 0x00, // mov gs:[10h], rsp -- Lưu User RSP vào vùng nhớ KPCR.UserRsp
+		/* 0x21 */ 0x65, 0x48, 0x8B, 0x24, 0x25, 0xA8, 0x01, 0x00, 0x00, // mov rsp, gs:[1A8h] -- Lấy Kernel RSP từ KPCR.KernelRsp vào RSP
+		/* 0x2A */ 0x50,                                           // push rax -- Lưu SSN hiện tại (eax) vào kernel stack
+		/* 0x2B */ 0x51,                                           // push rcx -- Lưu User RIP vào kernel stack
+		/* 0x2C */ 0x52,                                           // push rdx -- Lưu DesiredAccess (rcx) vào kernel stack
+		/* 0x2D */ 0x41, 0x50,                                     // push r8 -- Lưu ObjectAttributes vào kernel stack
+		/* 0x2F */ 0x41, 0x51,                                     // push r9 -- Lưu ClientId vào kernel stack
+		/* 0x31 */ 0x41, 0x52,                                     // push r10 -- Lưu ProcessHandle vào kernel stack
+        /* 0x33 */ 0x41, 0x53,                                     // push r11 -- Lưu User RFLAGS vào kernel stack
+		/* 0x35 */ 0x48, 0x83, 0xEC, 0x28,                         // sub rsp, 28h -- Mở rộng stack thêm 32 bytes trống và 16 bytes padding
+		/* 0x39 */ 0xFB,                                           // sti -- Bật lại ngắt 
+        /* 0x3A */ 0x48, 0x89, 0xD1,                               // mov rcx, rdx (DesiredAccess) 
         /* 0x3D */ 0x4C, 0x89, 0xCA,                               // mov rdx, r9  (ClientId)
         /* 0x40 */ 0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rax, <HandlerFunc>
         /* 0x4A */ 0xFF, 0xD0,                                     // call rax
@@ -276,8 +256,8 @@ static PUCHAR CreateSyscallHookStub(
         /* 0x5D */ 0x5A,                                           // pop rdx
         /* 0x5E */ 0x59,                                           // pop rcx
         /* 0x5F */ 0x58,                                           // pop rax
-        /* 0x60 */ 0x65, 0x48, 0x8B, 0x24, 0x25, 0x10, 0x00, 0x00, 0x00, // mov rsp, gs:[10h]
-        /* 0x69 */ 0x0F, 0x01, 0xF8,                               // swapgs
+		/* 0x60 */ 0x65, 0x48, 0x8B, 0x24, 0x25, 0x10, 0x00, 0x00, 0x00, // mov rsp, gs:[10h] -- Khôi phục User RSP 
+		/* 0x69 */ 0x0F, 0x01, 0xF8,                               // swapgs -- Đổi thanh ghi GS từ Kernel sang User KPCR
         /* 0x6C */ 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00,             // jmp qword ptr [rip+0]
         /* 0x72 */ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // <OriginalLstar>
 
@@ -290,27 +270,28 @@ static PUCHAR CreateSyscallHookStub(
         /* 0x86 */ 0x5A,                                           // pop rdx
         /* 0x87 */ 0x59,                                           // pop rcx
         /* 0x88 */ 0x58,                                           // pop rax
-        /* 0x89 */ 0xB8, 0x22, 0x00, 0x00, 0xC0,                   // mov eax, 0C0000022h (STATUS_ACCESS_DENIED)
+        /* 0x89 */ 0xB8, 0x22, 0x00, 0x00, 0xC0,                   // mov eax, 0C0000022h (STATUS_ACCESS_DENIED) -- Đặt mã lỗi
         /* 0x8E */ 0x65, 0x48, 0x8B, 0x24, 0x25, 0x10, 0x00, 0x00, 0x00, // mov rsp, gs:[10h]
         /* 0x97 */ 0x0F, 0x01, 0xF8,                               // swapgs
-        /* 0x9A */ 0x48, 0x0F, 0x07                                // sysretq
+		/* 0x9A */ 0x48, 0x0F, 0x07                                // sysretq -- Trả về User Mode với RAX=STATUS_ACCESS_DENIED
     };
 
+	// Tạo vùng nhớ NonPagedPoolExecute để chứa stub Assembly
     PUCHAR mem = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED_EXECUTE, sizeof(stubTemplate), POOL_TAG_SYSCALL);
     if (mem == NULL) {
         return NULL;
     }
 
-    RtlCopyMemory(mem, stubTemplate, sizeof(stubTemplate));
+    RtlCopyMemory(mem, stubTemplate, sizeof(stubTemplate)); // Chép byte mã máy stubTemplate vào vùng nhớ mem
     RtlCopyMemory(mem + 0x01, &TargetSsn, sizeof(ULONG));
     RtlCopyMemory(mem + 0x0D, &OriginalLstar, sizeof(ULONG_PTR));
     RtlCopyMemory(mem + 0x42, &HandlerFunc, sizeof(ULONG_PTR));
     RtlCopyMemory(mem + 0x72, &OriginalLstar, sizeof(ULONG_PTR));
 
-    return mem;
+	return mem; // Trả về con trỏ tới vùng stub Assembly
 }
 
-// 4. Đồng bộ trên TẤT CẢ CPU core để ghi MSR IA32_LSTAR
+// 4. Đồng bộ CPU core để ghi MSR IA32_LSTAR
 static ULONG_PTR IpiSetLstarCallback(_In_ ULONG_PTR Argument)
 {
     ULONG_PTR newLstar = Argument;
@@ -338,6 +319,7 @@ VOID DriverUnload(_In_ PDRIVER_OBJECT DriverObject)
     interval.QuadPart = -10000LL * 100; // 100ms
     KeDelayExecutionThread(KernelMode, FALSE, &interval);
 
+	// Giải phóng vùng nhớ stub Assembly
     if (g_HookStub != NULL) {
         ExFreePoolWithTag(g_HookStub, POOL_TAG_SYSCALL);
         g_HookStub = NULL;
@@ -371,10 +353,10 @@ NTSTATUS DriverEntry(
         (ULONG_PTR)ShouldBlockNtOpenProcess
     );
     if (g_HookStub == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES; 
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    // Ghi đè MSR IA32_LSTAR đồng bộ trên tất cả các nhân CPU
+    // Ghi đè MSR IA32_LSTAR đồng bộ trên các nhân CPU
     KeIpiGenericCall(IpiSetLstarCallback, (ULONG_PTR)g_HookStub);
 
     DbgPrintEx(
