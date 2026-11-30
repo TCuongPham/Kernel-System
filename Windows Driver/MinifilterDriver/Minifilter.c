@@ -4,9 +4,11 @@
 
 #pragma prefast(disable:__WARNING_ENCODE_MEMBER_FUNCTION_POINTER, "Not valid for kernel mode drivers")
 
-PFLT_FILTER gFilterHandle = NULL;
-PFLT_PORT   gServerPort = NULL;
-PFLT_PORT   gClientPort = NULL;
+PFLT_FILTER   gFilterHandle = NULL; // Handle của Filter Manager
+PFLT_PORT     gServerPort = NULL;
+PFLT_PORT     gClientPort = NULL;
+LARGE_INTEGER gRegCookie = { 0 }; // Cookie định danh driver khi đăng ký Registry callback
+BOOLEAN       gRegRegistered = FALSE; // Biến cờ xác định driver đăng ký Registry callback
 
 // Forward declarations
 DRIVER_INITIALIZE DriverEntry;
@@ -51,11 +53,14 @@ VOID ProcessNotifyRoutineEx(
     _In_ HANDLE ProcessId,
     _Inout_opt_ PPS_CREATE_NOTIFY_INFO CreateInfo);
 
+// Bắt sự kiện REGISTRY (CmRegisterCallbackEx)
+EX_CALLBACK_FUNCTION RegistryCallback;
+
 // Bảng đăng ký các thao tác I/O cần chặn
 CONST FLT_OPERATION_REGISTRATION Callbacks[] = {
     { IRP_MJ_CREATE,
-      0,
-      PreCreateCallback,
+      0, 
+      PreCreateCallback, 
       PostCreateCallback },
 
     { IRP_MJ_WRITE,
@@ -174,6 +179,7 @@ FLT_POSTOP_CALLBACK_STATUS PostCreateCallback(
     UNREFERENCED_PARAMETER(CompletionContext);
     UNREFERENCED_PARAMETER(Flags);
 
+    // Kiểm tra thao tác
     if (!NT_SUCCESS(Data->IoStatus.Status) || Data->IoStatus.Status == STATUS_REPARSE) {
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
@@ -249,11 +255,13 @@ FLT_PREOP_CALLBACK_STATUS PreSetInformationCallback(
     PVOID infoBuffer = Data->Iopb->Parameters.SetFileInformation.InfoBuffer;
 
     if (infoBuffer != NULL) {
+		// Kiểu FileDispositionInformation: kiểm tra cờ DeleteFile
         if (infoClass == FileDispositionInformation) {
             PFILE_DISPOSITION_INFORMATION info = (PFILE_DISPOSITION_INFORMATION)infoBuffer;
             if (info->DeleteFile) {
                 isDelete = TRUE;
             }
+			// Nếu là FileDispositionInformationEx, kiểm tra cờ FILE_DISPOSITION_FLAG_DELETE
         } else if (infoClass == FileDispositionInformationEx) {
             PMY_FILE_DISPOSITION_INFORMATION_EX infoEx = (PMY_FILE_DISPOSITION_INFORMATION_EX)infoBuffer;
             if (BooleanFlagOn(infoEx->Flags, FILE_DISPOSITION_FLAG_DELETE)) {
@@ -312,6 +320,116 @@ VOID ProcessNotifyRoutineEx(
     SendEventToUserMode(&event);
 }
 
+// ======================= REGISTRY CALLBACK =======================
+
+// Lấy tên Registry Key (và ValueName nếu có) rồi gửi lên User Mode
+VOID SendRegistryEvent(
+    _In_ MONITOR_EVENT_TYPE EventType,
+	_In_ PVOID KeyObject, // Con trỏ đến đối tượng Registry Key
+    _In_opt_ PCUNICODE_STRING ValueName)
+{
+    if (KeyObject == NULL) {
+        return;
+    }
+
+    PCUNICODE_STRING keyName = NULL;
+	// Lấy tên đầy đủ của Registry Key từ KeyObject
+    NTSTATUS status = CmCallbackGetKeyObjectIDEx(&gRegCookie, KeyObject, NULL, &keyName, 0);
+    if (!NT_SUCCESS(status) || keyName == NULL) {
+        return;
+    }
+
+    MONITOR_EVENT event = { 0 };
+    event.EventType = EventType;
+	event.ProcessId = HandleToULong(PsGetCurrentProcessId()); // Lấy PID của tiến trình thực hiện thao tác Registry
+
+    USHORT pos = 0;
+    USHORT keyChars = keyName->Length / sizeof(WCHAR); 
+    if (keyChars >= MAX_PATH_LEN) {
+        keyChars = MAX_PATH_LEN - 1;
+    }
+    if (keyChars > 0) {
+        RtlCopyMemory(event.TargetPath, keyName->Buffer, keyChars * sizeof(WCHAR));
+        pos = keyChars;
+    }
+
+    // Nối thêm "\ValueName" nếu có
+    if (ValueName != NULL && ValueName->Length > 0 && pos < MAX_PATH_LEN - 2) {
+        event.TargetPath[pos++] = L'\\';
+        USHORT valChars = ValueName->Length / sizeof(WCHAR);
+        USHORT remain = (MAX_PATH_LEN - 1) - pos;
+        if (valChars > remain) {
+            valChars = remain;
+        }
+        RtlCopyMemory(&event.TargetPath[pos], ValueName->Buffer, valChars * sizeof(WCHAR));
+        pos += valChars;
+    }
+
+	event.TargetPath[pos] = L'\0'; // Kết thúc chuỗi Unicode
+	CmCallbackReleaseKeyObjectIDEx(keyName); // Giải phóng vùng nhớ chứa tên Registry Key
+
+    if (event.TargetPath[0] != L'\0') {
+        SendEventToUserMode(&event);
+    }
+}
+
+NTSTATUS RegistryCallback(
+    _In_ PVOID CallbackContext,
+    _In_opt_ PVOID Argument1,
+    _In_opt_ PVOID Argument2)
+{
+    UNREFERENCED_PARAMETER(CallbackContext);
+
+	// Nếu không có Argument2 (thông tin thao tác Registry), bỏ qua
+    if (Argument2 == NULL) {
+        return STATUS_SUCCESS;
+    }
+
+	REG_NOTIFY_CLASS notifyClass = (REG_NOTIFY_CLASS)(ULONG_PTR)Argument1; // Lấy loại thao tác Registry từ Argument1
+
+    switch (notifyClass) {
+	// Bắt sự kiện TẠO KEY MỚI
+    case RegNtPostCreateKeyEx:
+    {
+        PREG_POST_OPERATION_INFORMATION postInfo = (PREG_POST_OPERATION_INFORMATION)Argument2;
+        if (NT_SUCCESS(postInfo->Status) && postInfo->Object != NULL && postInfo->PreInformation != NULL) {
+			// Kiểm tra xem key có thực sự được tạo mới không
+            PREG_CREATE_KEY_INFORMATION preInfo = (PREG_CREATE_KEY_INFORMATION)postInfo->PreInformation;
+            if (preInfo->Disposition != NULL && *preInfo->Disposition == REG_CREATED_NEW_KEY) {
+                SendRegistryEvent(EVENT_REG_CREATE_KEY, postInfo->Object, NULL);
+            }
+        }
+        break;
+    }
+	// Bắt sự kiện SET VALUE cho Registry Key
+    case RegNtPreSetValueKey:
+    {
+        PREG_SET_VALUE_KEY_INFORMATION info = (PREG_SET_VALUE_KEY_INFORMATION)Argument2;
+        SendRegistryEvent(EVENT_REG_SET_VALUE, info->Object, info->ValueName);
+        break;
+    }
+
+    case RegNtPreDeleteKey:
+    {
+        PREG_DELETE_KEY_INFORMATION info = (PREG_DELETE_KEY_INFORMATION)Argument2;
+        SendRegistryEvent(EVENT_REG_DELETE_KEY, info->Object, NULL);
+        break;
+    }
+
+    case RegNtPreDeleteValueKey:
+    {
+        PREG_DELETE_VALUE_KEY_INFORMATION info = (PREG_DELETE_VALUE_KEY_INFORMATION)Argument2;
+        SendRegistryEvent(EVENT_REG_DELETE_VALUE, info->Object, info->ValueName);
+        break;
+    }
+
+    default:
+        break;
+    }
+
+    return STATUS_SUCCESS;
+}
+
 // ======================= COMMUNICATION PORT CALLBACKS =======================
 
 NTSTATUS PortConnectNotify(
@@ -347,6 +465,12 @@ VOID PortDisconnectNotify(_In_opt_ PVOID ConnectionCookie)
 NTSTATUS MinifilterUnload(_In_ FLT_FILTER_UNLOAD_FLAGS Flags)
 {
     UNREFERENCED_PARAMETER(Flags);
+
+    // Hủy đăng ký Registry callback
+    if (gRegRegistered) {
+        CmUnRegisterCallback(gRegCookie);
+        gRegRegistered = FALSE;
+    }
 
     // Hủy đăng ký Process notify routine
     PsSetCreateProcessNotifyRoutineEx(ProcessNotifyRoutineEx, TRUE);
@@ -407,7 +531,7 @@ NTSTATUS DriverEntry(
         1 // Cho phep toi da 1 client ket noi
     );
 
-    FltFreeSecurityDescriptor(sd);
+	FltFreeSecurityDescriptor(sd); // Giải phóng Security Descriptor sau khi tạo port
 
     if (!NT_SUCCESS(status)) {
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "[Minifilter] FltCreateCommunicationPort failed: 0x%08X\n", status);
@@ -424,10 +548,25 @@ NTSTATUS DriverEntry(
         return status;
     }
 
-    // 4. Bắt đầu lắng nghe các sự kiện I/O file system
+    // 4. Đăng ký Callback theo dõi Registry
+    UNICODE_STRING regAltitude;
+    RtlInitUnicodeString(&regAltitude, L"370030");
+    status = CmRegisterCallbackEx(RegistryCallback, &regAltitude, DriverObject, NULL, &gRegCookie, NULL);
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "[Minifilter] CmRegisterCallbackEx failed: 0x%08X\n", status);
+        PsSetCreateProcessNotifyRoutineEx(ProcessNotifyRoutineEx, TRUE);
+        FltCloseCommunicationPort(gServerPort);
+        FltUnregisterFilter(gFilterHandle);
+        return status;
+    }
+    gRegRegistered = TRUE;
+
+    // 5. Bắt đầu lắng nghe các sự kiện I/O file system
     status = FltStartFiltering(gFilterHandle);
     if (!NT_SUCCESS(status)) {
         DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "[Minifilter] FltStartFiltering failed: 0x%08X\n", status);
+        CmUnRegisterCallback(gRegCookie);
+        gRegRegistered = FALSE;
         PsSetCreateProcessNotifyRoutineEx(ProcessNotifyRoutineEx, TRUE);
         FltCloseCommunicationPort(gServerPort);
         FltUnregisterFilter(gFilterHandle);

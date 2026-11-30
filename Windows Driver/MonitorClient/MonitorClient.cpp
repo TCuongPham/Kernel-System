@@ -87,6 +87,26 @@ int main()
             std::wcout << L"[PROC_EXIT]    PID: " << pEvent->ProcessId << L"\n";
             break;
 
+        case EVENT_REG_CREATE_KEY:
+            std::wcout << L"[REG_CREATE]   PID: " << pEvent->ProcessId
+                       << L" | Key: " << pEvent->TargetPath << L"\n";
+            break;
+
+        case EVENT_REG_SET_VALUE:
+            std::wcout << L"[REG_SETVAL]   PID: " << pEvent->ProcessId
+                       << L" | Target: " << pEvent->TargetPath << L"\n";
+            break;
+
+        case EVENT_REG_DELETE_KEY:
+            std::wcout << L"[REG_DELKEY]   PID: " << pEvent->ProcessId
+                       << L" | Key: " << pEvent->TargetPath << L"\n";
+            break;
+
+        case EVENT_REG_DELETE_VALUE:
+            std::wcout << L"[REG_DELVAL]   PID: " << pEvent->ProcessId
+                       << L" | Target: " << pEvent->TargetPath << L"\n";
+            break;
+
         default:
             break;
         }
