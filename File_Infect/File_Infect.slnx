@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="File_Infect.vcxproj" Id="fd564768-9d6e-4b13-ae8b-89ab2d2d566e" />
+</Solution>

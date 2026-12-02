@@ -3,7 +3,19 @@
     <Platform Name="ARM64" />
     <Platform Name="x64" />
   </Configurations>
+  <Project Path="DKOM_TokenSteal/DKOM_TokenSteal.vcxproj">
+    <Deploy />
+  </Project>
   <Project Path="IrpHookDriver/IrpHookDriver.vcxproj">
+    <Deploy />
+  </Project>
+  <Project Path="SSDTShadow_Hook/SSDTShadow_Hook.vcxproj">
+    <Deploy />
+  </Project>
+  <Project Path="SSDT_Hook/SSDT_Hook.vcxproj">
+    <Deploy />
+  </Project>
+  <Project Path="SYSCALL_EIP/SYSCALL_EIP.vcxproj">
     <Deploy />
   </Project>
 </Solution>

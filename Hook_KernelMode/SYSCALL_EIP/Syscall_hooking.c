@@ -237,7 +237,7 @@ static PUCHAR CreateSyscallHookStub(
 		/* 0x2F */ 0x41, 0x51,                                     // push r9 -- Lưu ClientId vào kernel stack
 		/* 0x31 */ 0x41, 0x52,                                     // push r10 -- Lưu ProcessHandle vào kernel stack
         /* 0x33 */ 0x41, 0x53,                                     // push r11 -- Lưu User RFLAGS vào kernel stack
-		/* 0x35 */ 0x48, 0x83, 0xEC, 0x28,                         // sub rsp, 28h -- Mở rộng stack thêm 32 bytes trống và 16 bytes padding
+		/* 0x35 */ 0x48, 0x83, 0xEC, 0x28,                         // sub rsp, 28h -- Mở rộng stack thêm 32 bytes trống và 8 bytes padding
 		/* 0x39 */ 0xFB,                                           // sti -- Bật lại ngắt 
         /* 0x3A */ 0x48, 0x89, 0xD1,                               // mov rcx, rdx (DesiredAccess) 
         /* 0x3D */ 0x4C, 0x89, 0xCA,                               // mov rdx, r9  (ClientId)
