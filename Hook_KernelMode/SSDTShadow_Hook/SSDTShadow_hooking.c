@@ -572,11 +572,11 @@ NTSTATUS DriverEntry(
         goto ExitAttach;
     }
 
-    // Giải mã địa chỉ hàm gốc NtUserQueryWindow từ Shadow[1]
+    // Lấy địa chỉ hàm gốc NtUserQueryWindow từ Shadow[1]
     LONG queryEntry = win32kTable->ServiceTableBase[idxQueryWindow];
     g_NtUserQueryWindow = (PFN_NT_USER_QUERY_WINDOW)((UCHAR*)win32kTable->ServiceTableBase + ((LONGLONG)queryEntry >> 4));
 
-    // Lưu trữ con trỏ tới entry SSDT Shadow của NtUserMessageCall và giá trị gốc
+    // Lưu con trỏ tới entry SSDT Shadow của NtUserMessageCall và giá trị gốc
     g_SsdtEntryPtr = &win32kTable->ServiceTableBase[idxMessageCall];
     g_OriginalSsdtEntry = *g_SsdtEntryPtr;
 

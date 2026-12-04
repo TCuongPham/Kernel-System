@@ -114,7 +114,7 @@ void* CreateTrampoline(void* targetFunc, size_t stolenBytesLen)
 #if defined(_M_X64) || defined(__x86_64__)
     // 3. Xử lý lệnh ở dòng thứ 3 của MessageBoxA (Windows 10/11 x64):
     //    44 39 1D [disp32]   
-    //    Nếu có lệnh này ở vị trí +7 (dài 7 bytes -> kết thúc ở +14), phải tính lại disp32 theo vị trí Trampoline mới
+    //    Nếu có lệnh này ở vị trí +7 (dài 7 bytes -> kết thúc ở +14), tính lại disp32 theo vị trí Trampoline mới
     if (stolenBytesLen >= 14 &&
         trampoline[7] == 0x44 && trampoline[8] == 0x39 && trampoline[9] == 0x1D) {
 

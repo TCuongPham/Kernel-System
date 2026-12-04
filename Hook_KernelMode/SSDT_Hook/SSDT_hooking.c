@@ -470,7 +470,7 @@ NTSTATUS DriverEntry(
         return STATUS_NOT_FOUND;
     }
 
-	// Lưu trữ con trỏ tới entry SSDT và giá trị gốc
+	// Lưu con trỏ tới entry SSDT và giá trị gốc
     g_SsdtEntryPtr = &ssdtBase->ServiceTableBase[ssn];
     g_OriginalSsdtEntry = *g_SsdtEntryPtr;
 

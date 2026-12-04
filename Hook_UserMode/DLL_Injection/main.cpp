@@ -192,7 +192,7 @@ bool InjectDLL(DWORD pid, const std::wstring& dllPath)
 // Entry point của injector
 int wmain(int argc, wchar_t* argv[])
 {
-	// Lấy tên tiến trình mục tiêu từ tham số, mặc định notepad.exe
+	// Lấy tên tiến trình mục tiêu từ tham số
     const wchar_t* targetProcName = (argc >= 2) ? argv[1] : L"notepad.exe";
 
 	// Lấy đường dẫn tới HookPayload.dll cùng thư mục với Injector.exe
@@ -214,7 +214,7 @@ int wmain(int argc, wchar_t* argv[])
         return 1;
     }
 
-	// Kiểm tra xem DLL được nạp, nếu chưa thì inject
+	// Kiểm tra xem DLL được nạp
     if (IsModuleLoadedInProcess(pid, L"HookPayload.dll")) {
         std::wcout << L"[!] HookPayload.dll da duoc nap vao tien trinh nay truoc do.\n";
     } else {
